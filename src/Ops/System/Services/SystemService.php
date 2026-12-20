@@ -40,7 +40,7 @@ class SystemService
 
         $meminfo['free_percentage'] = $meminfo['MemAvailable'] * 100 / $meminfo['MemTotal'];
         $meminfo['used_percentage'] = 100 - $meminfo['free_percentage'];
-        $cpuLoad = shell_exec("top -bn2 -d 0.01 | grep \"Cpu(s)\" | tail -n1 | awk -F ',' '{print 100 - $4}'");
+        $cpu = $this->cpuPercents();
         $diskSpaceRaw = shell_exec("df -h / | tail -n1");
         $diskSpace = preg_split("/\\s+/", $diskSpaceRaw);
         return [
@@ -49,54 +49,56 @@ class SystemService
             'mem_total' => $meminfo['MemTotal'],
             'mem_used' => $meminfo['MemTotal'] - $meminfo['MemAvailable'],
             'used_percentage' => $meminfo['used_percentage'],
-            'cpu_load' => (float)$cpuLoad,
+            'cpu_load' => $cpu['load'],
             'disk_space_free' => $diskSpace[3],
             'disk_space_used' => $diskSpace[2],
             'disk_space_used_precentage' => $diskSpace[4],
             'disk_space_total' => $diskSpace[1],
-            'cpu_steal' => $this->cpuStealPercent(),
+            'cpu_steal' => $cpu['steal'],
         ];
     }
 
     /**
-     * Percentage of CPU time the hypervisor gave to OTHER tenants while we had work ready —
-     * "steal". Meaningful only on a shared-vCPU host, which is exactly what we run on.
+     * CPU in use and CPU "steal" over the last second, as percentages of all cores' time.
      *
-     * This is the number that decides whether the box should move to dedicated vCPU. Without it
-     * the choice is guesswork: high load average looks identical whether we are busy or merely
-     * waiting for a core.
+     * Steal is the time the hypervisor gave to OTHER tenants while we had work ready: the number
+     * that decides whether a shared-vCPU box should move to dedicated ones.
      *
-     * `/proc/stat` counts jiffies since boot, so a single reading is a lifetime average and would
-     * never show a problem that started this week. Two readings a moment apart give the current
-     * rate instead. The sample is deliberately short — this runs inside a monitoring tick, and a
-     * 100 ms window is enough to catch sustained steal, which is the only kind that matters.
+     * `/proc/stat` counts jiffies since boot, so one reading is a lifetime average; two readings
+     * give the current rate. The window is a full second on purpose: the kernel counts in 10 ms
+     * steps, so a 10 ms window (as `top -d 0.01` gave) reads 0% or 100% by chance, and one short
+     * cron job starting at second 0 together with the alert task sent "CPU 100%" emails.
      *
-     * @return float steal as a percentage of total CPU time, 0.0 when unavailable (non-Linux,
-     *               or a container without /proc/stat)
+     * @return array{load: float, steal: float} 0.0 when unavailable (no /proc/stat)
      */
-    private function cpuStealPercent(): float
+    private function cpuPercents(): array
     {
+        $none = ['load' => 0.0, 'steal' => 0.0];
         $first = $this->readCpuJiffies();
         if ($first === null) {
-            return 0.0;
+            return $none;
         }
-        usleep(100000); // 100 ms
+        usleep(1000000); // yields to other coroutines under Swoole's hooks
         $second = $this->readCpuJiffies();
         if ($second === null) {
-            return 0.0;
+            return $none;
         }
-        $totalDelta = $second['total'] - $first['total'];
-        if ($totalDelta <= 0) {
-            return 0.0; // clock granularity — no ticks elapsed, nothing to report
+        $total = $second['total'] - $first['total'];
+        if ($total <= 0) {
+            return $none;
         }
-        return round(($second['steal'] - $first['steal']) * 100 / $totalDelta, 2);
+        return [
+            'load' => round(max(0, $total - ($second['idle'] - $first['idle'])) * 100 / $total, 2),
+            'steal' => round(($second['steal'] - $first['steal']) * 100 / $total, 2),
+        ];
     }
 
     /**
-     * The aggregate `cpu` line of /proc/stat as [total, steal] jiffies.
-     * Field 8 is steal; everything on the line sums to total CPU time.
+     * The aggregate `cpu` line of /proc/stat as [total, idle, steal] jiffies.
+     * Fields 4 and 5 are idle and iowait, 8 is steal. 9 and 10 (guest time) are already inside
+     * fields 1 and 2, so the total is the first eight.
      *
-     * @return array{total: int, steal: int}|null
+     * @return array{total: int, idle: int, steal: int}|null
      */
     private function readCpuJiffies(): ?array
     {
@@ -110,7 +112,8 @@ class SystemService
             return null; // kernel too old to report steal
         }
         return [
-            'total' => (int) array_sum(array_map('intval', $fields)),
+            'total' => (int) array_sum(array_map('intval', array_slice($fields, 0, 8))),
+            'idle' => (int) $fields[3] + (int) $fields[4],
             'steal' => (int) $fields[7],
         ];
     }
